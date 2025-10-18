@@ -1,8 +1,6 @@
 import json
 import os
-
-from google.adk.agents.llm_agent import Agent
-from google.adk.tools.mcp_tool.mcp_toolset import MCPToolset, StdioServerParameters
+from typing import Any
 
 from remote_mcp_agent.prompt import NOTION_PROMPT
 
@@ -15,25 +13,39 @@ from remote_mcp_agent.prompt import NOTION_PROMPT
 # https://github.com/makenotion/notion-mcp-server
 # https://github.com/makenotion/notion-mcp-server/blob/main/scripts/notion-openapi.json
 
-NOTION_API_KEY = os.getenv("NOTION_API_KEY")
-if NOTION_API_KEY is None:
-    raise ValueError("NOTION_API_KEY is not set")
+def create_root_agent() -> Any:
+    """Create the Notion MCP agent lazily and only read env when needed."""
+    # Lazy import to avoid loading heavy deps on import
+    from google.adk.agents.llm_agent import Agent  # type: ignore
+    from google.adk.tools.mcp_tool.mcp_toolset import (  # type: ignore
+        MCPToolset,
+        StdioServerParameters,
+    )
 
-NOTION_MCP_HEADERS = json.dumps(
-    {"Authorization": f"Bearer {NOTION_API_KEY}", "Notion-Version": "2022-06-28"}
-)
+    notion_api_key = os.getenv("NOTION_API_KEY")
+    if notion_api_key is None:
+        raise ValueError("NOTION_API_KEY is not set")
 
-root_agent = Agent(
-    model="gemini-2.0-flash",
-    name="Notion_MCP_Agent",
-    instruction=NOTION_PROMPT,
-    tools=[
-        MCPToolset(
-            connection_params=StdioServerParameters(
-                command="npx",
-                args=["-y", "@notionhq/notion-mcp-server"],
-                env={"OPENAPI_MCP_HEADERS": NOTION_MCP_HEADERS},
-            )
-        ),
-    ],
-)
+    notion_mcp_headers = json.dumps(
+        {"Authorization": f"Bearer {notion_api_key}", "Notion-Version": "2022-06-28"}
+    )
+
+    return Agent(
+        model="gemini-2.0-flash",
+        name="Notion_MCP_Agent",
+        instruction=NOTION_PROMPT,
+        tools=[
+            MCPToolset(
+                connection_params=StdioServerParameters(
+                    command="npx",
+                    args=["-y", "@notionhq/notion-mcp-server"],
+                    env={"OPENAPI_MCP_HEADERS": notion_mcp_headers},
+                )
+            ),
+        ],
+    )
+
+
+if __name__ == "__main__":
+    _agent = create_root_agent()
+    print(f"Created agent: {_agent.name}")
