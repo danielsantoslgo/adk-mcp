@@ -3,25 +3,61 @@ import json
 import logging  # Added logging
 import os
 import sqlite3  # For database operations
+from typing import Any, Dict, List, Optional
 
-import mcp.server.stdio  # type: ignore # For running as a stdio server
-from dotenv import load_dotenv # type: ignore
+# Lazy import wrappers to keep import-time fast for simple operations
+def _lazy_imports() -> dict:
+    imports: Dict[str, Any] = {}
+    # Load dotenv if present but do not require it
+    try:
+        from dotenv import load_dotenv  # type: ignore
 
-# ADK Tool Imports
-from google.adk.tools.function_tool import FunctionTool # type: ignore
-from google.adk.tools.mcp_tool.conversion_utils import adk_to_mcp_tool_type # type: ignore
+        imports["load_dotenv"] = load_dotenv
+    except Exception:  # Optional dependency
+        imports["load_dotenv"] = None
 
-# MCP Server Imports
-from mcp import types as mcp_types  # type: ignore # Use alias to avoid conflict
-from mcp.server.lowlevel import NotificationOptions, Server # type: ignore
-from mcp.server.models import InitializationOptions # type: ignore
+    # ADK Tool Imports
+    try:
+        from google.adk.tools.function_tool import FunctionTool  # type: ignore
+        from google.adk.tools.mcp_tool.conversion_utils import (  # type: ignore
+            adk_to_mcp_tool_type,
+        )
 
-load_dotenv()
+        imports["FunctionTool"] = FunctionTool
+        imports["adk_to_mcp_tool_type"] = adk_to_mcp_tool_type
+    except Exception:  # Defer to runtime errors if missing when used
+        imports["FunctionTool"] = None
+        imports["adk_to_mcp_tool_type"] = None
+
+    # MCP Server Imports
+    try:
+        import mcp.server.stdio  # type: ignore
+        from mcp import types as mcp_types  # type: ignore
+        from mcp.server.lowlevel import NotificationOptions, Server  # type: ignore
+        from mcp.server.models import InitializationOptions  # type: ignore
+
+        imports["mcp_stdio"] = mcp.server.stdio
+        imports["mcp_types"] = mcp_types
+        imports["NotificationOptions"] = NotificationOptions
+        imports["Server"] = Server
+        imports["InitializationOptions"] = InitializationOptions
+    except Exception:
+        imports["mcp_stdio"] = None
+        imports["mcp_types"] = None
+        imports["NotificationOptions"] = None
+        imports["Server"] = None
+        imports["InitializationOptions"] = None
+
+    return imports
+
+_imports = _lazy_imports()
+if _imports.get("load_dotenv"):
+    _imports["load_dotenv"]()
 
 # --- Logging Setup ---
 LOG_FILE_PATH = os.path.join(os.path.dirname(__file__), "mcp_server_activity.log")
 logging.basicConfig(
-    level=logging.DEBUG,
+    level=os.getenv("MCP_LOG_LEVEL", "INFO"),
     format="%(asctime)s - %(levelname)s - [%(filename)s:%(lineno)d] - %(message)s",
     handlers=[
         logging.FileHandler(LOG_FILE_PATH, mode="w"),
@@ -34,9 +70,21 @@ DATABASE_PATH = os.path.join(os.path.dirname(__file__), "database.db")
 
 # --- Database Utility Functions ---
 def get_db_connection():
+    # Faster SQLite pragmas for read-heavy workloads
     conn = sqlite3.connect(DATABASE_PATH)
     conn.row_factory = sqlite3.Row  # To access columns by name
+    try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA temp_store=MEMORY;")
+        conn.execute("PRAGMA mmap_size=268435456;")  # 256MB
+        conn.execute("PRAGMA cache_size=-20000;")  # ~20MB cache
+    except sqlite3.Error:
+        pass
     return conn
+
+
+_tables_cache: Optional[List[str]] = None
 
 
 def list_db_tables(dummy_param: str) -> dict:
@@ -49,12 +97,15 @@ def list_db_tables(dummy_param: str) -> dict:
         dict: A dictionary with keys 'success' (bool), 'message' (str),
               and 'tables' (list[str]) containing the table names if successful.
     """
+    global _tables_cache
     try:
-        conn = get_db_connection()
-        cursor = conn.cursor()
-        cursor.execute("SELECT name FROM sqlite_master WHERE type='table';")
-        tables = [row[0] for row in cursor.fetchall()]
-        conn.close()
+        if _tables_cache is None:
+            conn = get_db_connection()
+            cursor = conn.cursor()
+            cursor.execute("SELECT name FROM sqlite_master WHERE type='table';")
+            _tables_cache = [row[0] for row in cursor.fetchall()]
+            conn.close()
+        tables = _tables_cache
         return {
             "success": True,
             "message": "Tables listed successfully.",
@@ -70,8 +121,15 @@ def list_db_tables(dummy_param: str) -> dict:
         }
 
 
+_schema_cache: dict[str, list[dict]] = {}
+
+
 def get_table_schema(table_name: str) -> dict:
     """Gets the schema (column names and types) of a specific table."""
+    if table_name in _schema_cache:
+        columns = _schema_cache[table_name]
+        return {"table_name": table_name, "columns": columns}
+
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute(f"PRAGMA table_info('{table_name}');")  # Use PRAGMA for schema
@@ -81,6 +139,7 @@ def get_table_schema(table_name: str) -> dict:
         raise ValueError(f"Table '{table_name}' not found or no schema information.")
 
     columns = [{"name": row["name"], "type": row["type"]} for row in schema_info]
+    _schema_cache[table_name] = columns
     return {"table_name": table_name, "columns": columns}
 
 
@@ -200,9 +259,15 @@ def delete_data(table_name: str, condition: str) -> dict:
 logging.info(
     "Creating MCP Server instance for SQLite DB..."
 )  # Changed print to logging.info
+Server = _imports["Server"]
+if Server is None:
+    raise RuntimeError("MCP Server dependency not available")
 app = Server("sqlite-db-mcp-server")
 
 # Wrap database utility functions as ADK FunctionTools
+FunctionTool = _imports["FunctionTool"]
+if FunctionTool is None:
+    raise RuntimeError("ADK FunctionTool dependency not available")
 ADK_DB_TOOLS = {
     "list_db_tables": FunctionTool(func=list_db_tables),
     "get_table_schema": FunctionTool(func=get_table_schema),
@@ -213,7 +278,7 @@ ADK_DB_TOOLS = {
 
 
 @app.list_tools()
-async def list_mcp_tools() -> list[mcp_types.Tool]:
+async def list_mcp_tools() -> list[Any]:
     """MCP handler to list tools this server exposes."""
     logging.info(
         "MCP Server: Received list_tools request."
@@ -223,6 +288,9 @@ async def list_mcp_tools() -> list[mcp_types.Tool]:
         if not adk_tool_instance.name:
             adk_tool_instance.name = tool_name
 
+        adk_to_mcp_tool_type = _imports["adk_to_mcp_tool_type"]
+        if adk_to_mcp_tool_type is None:
+            raise RuntimeError("ADK to MCP conversion utility not available")
         mcp_tool_schema = adk_to_mcp_tool_type(adk_tool_instance)
         logging.info(  # Changed print to logging.info
             f"MCP Server: Advertising tool: {mcp_tool_schema.name}, InputSchema: {mcp_tool_schema.inputSchema}"
@@ -232,7 +300,7 @@ async def list_mcp_tools() -> list[mcp_types.Tool]:
 
 
 @app.call_tool()
-async def call_mcp_tool(name: str, arguments: dict) -> list[mcp_types.TextContent]:
+async def call_mcp_tool(name: str, arguments: dict) -> list[Any]:
     """MCP handler to execute a tool call requested by an MCP client."""
     logging.info(
         f"MCP Server: Received call_tool request for '{name}' with args: {arguments}"
@@ -249,6 +317,7 @@ async def call_mcp_tool(name: str, arguments: dict) -> list[mcp_types.TextConten
                 f"MCP Server: ADK tool '{name}' executed. Response: {adk_tool_response}"
             )
             response_text = json.dumps(adk_tool_response, indent=2)
+            mcp_types = _imports["mcp_types"]
             return [mcp_types.TextContent(type="text", text=response_text)]
 
         except Exception as e:
@@ -270,24 +339,28 @@ async def call_mcp_tool(name: str, arguments: dict) -> list[mcp_types.TextConten
             "message": f"Tool '{name}' not implemented by this server.",
         }
         error_text = json.dumps(error_payload)
+        mcp_types = _imports["mcp_types"]
         return [mcp_types.TextContent(type="text", text=error_text)]
 
 
 # --- MCP Server Runner ---
 async def run_mcp_stdio_server():
     """Runs the MCP server, listening for connections over standard input/output."""
-    async with mcp.server.stdio.stdio_server() as (read_stream, write_stream):
+    mcp_stdio = _imports["mcp_stdio"]
+    if mcp_stdio is None:
+        raise RuntimeError("MCP stdio dependency not available")
+    async with mcp_stdio.stdio_server() as (read_stream, write_stream):
         logging.info(
             "MCP Stdio Server: Starting handshake with client..."
         )  # Changed print to logging.info
         await app.run(
             read_stream,
             write_stream,
-            InitializationOptions(
+            _imports["InitializationOptions"](
                 server_name=app.name,
                 server_version="0.1.0",
                 capabilities=app.get_capabilities(
-                    notification_options=NotificationOptions(),
+                    notification_options=_imports["NotificationOptions"](),
                     experimental_capabilities={},
                 ),
             ),

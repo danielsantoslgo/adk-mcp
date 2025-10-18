@@ -1,2 +1,5 @@
 google-adk==1.0.0
+# Keep MCP libs minimal and allow patch bumps for security fixes
 mcp==1.9.1
+# Optional: dotenv is only used if present; do not force install
+# python-dotenv>=1.0,<2.0

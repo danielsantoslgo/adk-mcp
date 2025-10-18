@@ -1,5 +1,6 @@
 import os
 import sqlite3
+from typing import Iterable, Tuple
 
 DATABASE_PATH = os.path.join(os.path.dirname(__file__), "database.db")
 
@@ -40,27 +41,23 @@ def create_database():
         print("Created 'todos' table.")
 
         # Insert dummy users
-        dummy_users = [
+        dummy_users: Iterable[Tuple[str, str]] = (
             ("alice", "alice@example.com"),
             ("bob", "bob@example.com"),
             ("charlie", "charlie@example.com"),
-        ]
-        cursor.executemany(
-            "INSERT INTO users (username, email) VALUES (?, ?)", dummy_users
         )
+        cursor.executemany("INSERT INTO users (username, email) VALUES (?, ?)", dummy_users)
         print(f"Inserted {len(dummy_users)} dummy users.")
 
         # Insert dummy todos
-        dummy_todos = [
+        dummy_todos: Iterable[Tuple[int, str, int]] = (
             (1, "Buy groceries", 0),
             (1, "Read a book", 1),
             (2, "Finish project report", 0),
             (2, "Go for a run", 0),
             (3, "Plan weekend trip", 1),
-        ]
-        cursor.executemany(
-            "INSERT INTO todos (user_id, task, completed) VALUES (?, ?, ?)", dummy_todos
         )
+        cursor.executemany("INSERT INTO todos (user_id, task, completed) VALUES (?, ?, ?)", dummy_todos)
         print(f"Inserted {len(dummy_todos)} dummy todos.")
 
         conn.commit()
